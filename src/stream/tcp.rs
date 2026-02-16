@@ -174,7 +174,12 @@ pub struct IpStackTcpStream {
     config: Arc<TcpConfig>,
 }
 
+pub trait Firewall {
+    fn accept_tuple(&mut self, src: core::net::SocketAddr, dst: core::net::SocketAddr) -> impl Future<Output = bool> + Send;
+}
+
 impl IpStackTcpStream {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         src_addr: SocketAddr,
         dst_addr: SocketAddr,
@@ -183,6 +188,7 @@ impl IpStackTcpStream {
         mtu: u16,
         destroy_messenger: Option<::tokio::sync::oneshot::Sender<()>>,
         config: Arc<TcpConfig>,
+        firewall_accept: bool,
     ) -> Result<IpStackTcpStream, IpStackError> {
         let tcb = Tcb::new(
             SeqNum(tcp.sequence_number),
@@ -194,6 +200,13 @@ impl IpStackTcpStream {
             config.max_retransmit_count,
         );
         let tuple = NetworkTuple::new(src_addr, dst_addr, true);
+        if !firewall_accept {
+            if let Err(err) = write_packet_to_device(&up_packet_sender, tuple, &tcb, None, ACK | RST, None, None) {
+                log::warn!("Error sending RST/ACK packet: {err}");
+            }
+            let info = format!("Firewall denied packet: {tuple} {}", tcp_header_fmt(&tcp));
+            return Err(IpStackError::IoError(std::io::Error::new(ConnectionRefused, info)));
+        }
         if !tcp.syn {
             if !tcp.rst
                 && let Err(err) = write_packet_to_device(&up_packet_sender, tuple, &tcb, None, ACK | RST, None, None)

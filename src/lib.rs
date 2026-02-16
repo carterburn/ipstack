@@ -21,6 +21,7 @@ mod stream;
 pub use self::error::{IpStackError, Result};
 pub use self::stream::{IpStackStream, IpStackTcpStream, IpStackUdpStream, IpStackUnknownTransport};
 pub use self::stream::{TcpConfig, TcpOptions};
+pub use self::stream::Firewall;
 pub use etherparse::IpNumber;
 
 #[cfg(unix)]
@@ -249,14 +250,15 @@ impl IpStack {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn new<Device>(config: IpStackConfig, device: Device) -> IpStack
+    pub fn new<Device, F>(config: IpStackConfig, device: Device, firewall: F) -> IpStack
     where
         Device: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        F: Firewall + Send + Sync + 'static
     {
         let (accept_sender, accept_receiver) = mpsc::unbounded_channel::<IpStackStream>();
         IpStack {
             accept_receiver,
-            handle: run(config, device, accept_sender),
+            handle: run(config, device, accept_sender, firewall),
         }
     }
 
@@ -304,10 +306,11 @@ impl Drop for IpStack {
     }
 }
 
-fn run<Device: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+fn run<Device: AsyncRead + AsyncWrite + Unpin + Send + 'static, F: Firewall + Send + Sync + 'static>(
     config: IpStackConfig,
     mut device: Device,
     accept_sender: UnboundedSender<IpStackStream>,
+    mut firewall: F,
 ) -> JoinHandle<Result<()>> {
     let mut sessions: SessionCollection = AHashMap::new();
     let (session_remove_tx, mut session_remove_rx) = mpsc::unbounded_channel::<NetworkTuple>();
@@ -320,7 +323,7 @@ fn run<Device: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         loop {
             select! {
                 Ok(n) = device.read(&mut buffer) => {
-                    if let Err(e) = process_device_read(&buffer[offset..n], &mut sessions, &session_remove_tx, &up_pkt_sender, &config, &accept_sender).await {
+                    if let Err(e) = process_device_read(&buffer[offset..n], &mut sessions, &session_remove_tx, &up_pkt_sender, &config, &accept_sender, &mut firewall).await {
                         let io_err: std::io::Error = e.into();
                         if io_err.kind() == std::io::ErrorKind::ConnectionRefused {
                             log::trace!("Received junk data: {io_err}");
@@ -341,14 +344,15 @@ fn run<Device: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     })
 }
 
-async fn process_device_read(
+async fn process_device_read<F>(
     data: &[u8],
     sessions: &mut SessionCollection,
     session_remove_tx: &UnboundedSender<NetworkTuple>,
     up_pkt_sender: &PacketSender,
     config: &IpStackConfig,
     accept_sender: &UnboundedSender<IpStackStream>,
-) -> Result<()> {
+    firewall: &mut F
+) -> Result<()> where F: Firewall {
     let Ok(packet) = NetworkPacket::parse(data) else {
         let stream = IpStackStream::UnknownNetwork(data.to_owned());
         accept_sender.send(stream)?;
@@ -377,7 +381,7 @@ async fn process_device_read(
         }
         std::collections::hash_map::Entry::Vacant(entry) => {
             let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-            let ip_stack_stream = create_stream(packet, config, up_pkt_sender.clone(), Some(tx))?;
+            let ip_stack_stream = create_stream(packet, config, up_pkt_sender.clone(), Some(tx), firewall.accept_tuple(network_tuple.src, network_tuple.dst).await)?;
             let session_remove_tx = session_remove_tx.clone();
             tokio::spawn(async move {
                 rx.await.ok();
@@ -399,12 +403,13 @@ fn create_stream(
     cfg: &IpStackConfig,
     up_pkt_sender: PacketSender,
     msgr: Option<::tokio::sync::oneshot::Sender<()>>,
+    accept: bool,
 ) -> Result<IpStackStream> {
     let src_addr = packet.src_addr();
     let dst_addr = packet.dst_addr();
     match packet.transport_header() {
         TransportHeader::Tcp(h) => {
-            let stream = IpStackTcpStream::new(src_addr, dst_addr, h.clone(), up_pkt_sender, cfg.mtu, msgr, cfg.tcp_config.clone())?;
+            let stream = IpStackTcpStream::new(src_addr, dst_addr, h.clone(), up_pkt_sender, cfg.mtu, msgr, cfg.tcp_config.clone(), accept)?;
             Ok(IpStackStream::Tcp(stream))
         }
         TransportHeader::Udp(_) => {
